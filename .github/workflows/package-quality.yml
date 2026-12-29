@@ -21,7 +21,8 @@ jobs:
       - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
         with:
           php-version: ${{ matrix.php }}
-          extensions: curl, intl, mbstring, pdo_sqlite, sockets, zip, sodium, redis
+          # Exercise the documented fallback when the optional Imagick extension is absent.
+          extensions: curl, intl, mbstring, pdo_sqlite, sockets, zip, sodium, redis, :imagick
           coverage: none
           tools: composer:v2
       - run: composer install --no-interaction --no-plugins --no-scripts --prefer-dist
