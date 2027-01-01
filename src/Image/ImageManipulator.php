@@ -19,6 +19,9 @@ final class ImageManipulator
 {
     private \GdImage|\Imagick $image;
 
+    /** EXIF orientation of a JPEG opened with GD: 1 is upright. */
+    private int $orientation = 1;
+
     /** Current image width. */
     public int $width {
         get => $this->image instanceof \Imagick
@@ -41,6 +44,10 @@ final class ImageManipulator
     public function __construct(string $data, private readonly ImageDriver $driver = ImageDriver::Gd)
     {
         $this->image = $this->createFromString($data);
+
+        if ($driver === ImageDriver::Gd) {
+            $this->orientation = self::readOrientation($data);
+        }
     }
 
     public function __destruct()
@@ -169,6 +176,8 @@ final class ImageManipulator
     public function autoOrient(): self
     {
         if (!$this->isImagick) {
+            $this->orientGd();
+
             return $this;
         }
 
@@ -258,6 +267,45 @@ final class ImageManipulator
         $this->preserveTransparency($image);
 
         return $image;
+    }
+
+    /** GD drops the EXIF data, so it is read from the file. Needs ext-exif. */
+    private static function readOrientation(string $data): int
+    {
+        if (!function_exists('exif_read_data') || !str_starts_with($data, "\xFF\xD8")) {
+            return 1;
+        }
+
+        $exif  = @exif_read_data('data://image/jpeg;base64,' . base64_encode($data));
+        $value = is_array($exif) ? $exif['Orientation'] ?? 1 : 1;
+
+        return is_int($value) ? $value : 1;
+    }
+
+    private function orientGd(): void
+    {
+        $angle = match ($this->orientation) {
+            3, 4 => 180,
+            5, 6 => -90,
+            7, 8 => 90,
+            default => 0,
+        };
+
+        if ($angle !== 0) {
+            $rotated = imagerotate($this->image, $angle, 0);
+
+            if ($rotated === false) {
+                throw new ImageProcessingException('Failed to rotate the image');
+            }
+
+            $this->image = $rotated;
+        }
+
+        if (in_array($this->orientation, [2, 4, 5, 7], true)) {
+            imageflip($this->image, IMG_FLIP_HORIZONTAL);
+        }
+
+        $this->orientation = 1;
     }
 
     private function preserveTransparency(\GdImage $image): void
