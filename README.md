@@ -8,7 +8,7 @@ Production-ready file storage, upload, and image processing for the MonkeysLegio
 
 | Feature | Status |
 |---------|--------|
-| Multi-driver storage (Local, S3, GCS, Memory) | ✅ |
+| Multi-driver storage (Local, S3, GCS, Azure, Memory) | ✅ |
 | Presigned upload URLs (browser → S3 direct) | ✅ |
 | MIME content sniffing (anti-spoofing) | ✅ |
 | Atomic writes (tmp + rename) | ✅ |
@@ -171,6 +171,23 @@ $local = new LocalDriver(
     defaultVisibility: Visibility::Public,
 );
 ```
+
+### AzureBlobDriver
+
+No extra library is needed. Create the container first.
+
+```php
+// With an account key. "UseDevelopmentStorage=true" connects to the local emulator.
+$driver = new AzureBlobDriver('AccountName=…;AccountKey=…', 'uploads');
+
+// With the managed identity of a Container App, App Service or Function
+$driver = new AzureBlobDriver('', 'uploads', options: [
+    'endpoint'  => 'https://account.blob.core.windows.net',
+    'client_id' => '…', // only for a user-assigned identity
+]);
+```
+
+The identity needs the role *Storage Blob Data Contributor*. Signed URLs need an account key.
 
 ### MemoryDriver (Testing)
 ```php

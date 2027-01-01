@@ -6,43 +6,60 @@ namespace MonkeysLegion\Files\Driver;
 use MonkeysLegion\Files\Contracts\CloudStorageInterface;
 use MonkeysLegion\Files\Exception\StorageException;
 use MonkeysLegion\Files\Visibility;
+use MonkeysLegion\HttpClient\Contracts\TransportInterface;
+use MonkeysLegion\HttpClient\DTO\ClientConfig;
+use MonkeysLegion\HttpClient\DTO\HttpResponse;
+use MonkeysLegion\HttpClient\DTO\RequestContext;
+use MonkeysLegion\HttpClient\Enum\HttpMethod;
+use MonkeysLegion\HttpClient\Transport\CurlTransport;
 
 /**
  * MonkeysLegion Framework — Files Package
  *
- * Azure Blob Storage driver with lazy client initialization,
- * signed URLs (SAS tokens), and presigned upload support.
+ * Azure Blob Storage driver. It calls the storage REST API directly and signs in with:
+ *  - a connection string that has an account key or a shared access signature, or
+ *  - the managed identity of an Azure Container App, App Service or Function,
+ *    when the connection string is empty and the `endpoint` option is set.
  *
- * Requires `microsoft/azure-storage-blob ^1.5` (suggest dependency).
+ * Signed URLs need an account key.
  *
  * @copyright 2026 MonkeysCloud Team
  * @license   MIT
  */
 final class AzureBlobDriver implements CloudStorageInterface
 {
-    private ?object $client = null;
+    private const string API_VERSION = '2021-12-02';
+
+    /** @var array{endpoint: string, account: string, key: string, sas: string}|null */
+    private ?array $connection = null;
+
+    /** @var array{value: string, expires: int}|null */
+    private ?array $token = null;
+
+    private ?TransportInterface $transport;
 
     public function __construct(
         private readonly string $connectionString,
         private readonly string $container,
         private readonly string $prefix = '',
         private readonly Visibility $defaultVisibility = Visibility::Private,
-        /** @var array<string, mixed> */
+        /** @var array<string, mixed> url: public address, endpoint: account address, client_id: user-assigned identity */
         private readonly array $options = [],
-    ) {}
+        ?TransportInterface $transport = null,
+    ) {
+        $this->transport = $transport;
+    }
 
     // ── Write Operations ─────────────────────────────────────────
 
     public function put(string $path, string $contents, array $options = []): bool
     {
-        $key  = $this->prefixedPath($path);
-        $blob = $this->getClient();
+        $type = $options['content_type'] ?? $this->detectMimeFromContents($contents);
 
-        $blobOptions = new \MicrosoftAzure\Storage\Blob\Models\CreateBlockBlobOptions();
-        $contentType = $options['content_type'] ?? $this->detectMimeFromContents($contents);
-        $blobOptions->setContentType($contentType);
-
-        $blob->createBlockBlob($this->container, $key, $contents, $blobOptions);
+        $this->expect('put', $this->send(HttpMethod::PUT, $this->prefixedPath($path), headers: [
+            'Content-Type'   => is_string($type) ? $type : 'application/octet-stream',
+            'x-ms-blob-type' => 'BlockBlob',
+        ], body: $contents), 201);
 
         return true;
     }
@@ -80,44 +97,42 @@ final class AzureBlobDriver implements CloudStorageInterface
 
     public function get(string $path): ?string
     {
-        try {
-            $result = $this->getClient()->getBlob($this->container, $this->prefixedPath($path));
-            $stream = $result->getContentStream();
+        $response = $this->send(HttpMethod::GET, $this->prefixedPath($path));
 
-            return stream_get_contents($stream) ?: null;
-        } catch (\MicrosoftAzure\Storage\Common\Exceptions\ServiceException $e) {
-            if ($e->getCode() === 404) {
-                return null;
-            }
-            throw new StorageException("Azure get failed: {$e->getMessage()}", 0, $e);
+        if ($response->statusCode === 404) {
+            return null;
         }
+
+        $this->expect('get', $response, 200);
+
+        return $response->body;
     }
 
     public function getStream(string $path): mixed
     {
-        try {
-            $result = $this->getClient()->getBlob($this->container, $this->prefixedPath($path));
+        $contents = $this->get($path);
 
-            return $result->getContentStream();
-        } catch (\MicrosoftAzure\Storage\Common\Exceptions\ServiceException $e) {
-            if ($e->getCode() === 404) {
-                return null;
-            }
-            throw new StorageException("Azure getStream failed: {$e->getMessage()}", 0, $e);
+        if ($contents === null) {
+            return null;
         }
+
+        $stream = fopen('php://temp', 'r+b');
+
+        if ($stream === false) {
+            throw new StorageException('Failed to open a temporary stream');
+        }
+
+        fwrite($stream, $contents);
+        rewind($stream);
+
+        return $stream;
     }
 
     // ── Delete Operations ────────────────────────────────────────
 
     public function delete(string $path): bool
     {
-        try {
-            $this->getClient()->deleteBlob($this->container, $this->prefixedPath($path));
-        } catch (\MicrosoftAzure\Storage\Common\Exceptions\ServiceException $e) {
-            if ($e->getCode() !== 404) {
-                throw new StorageException("Azure delete failed: {$e->getMessage()}", 0, $e);
-            }
-        }
+        $this->deleteBlob($this->prefixedPath($path));
 
         return true;
     }
@@ -126,57 +141,22 @@ final class AzureBlobDriver implements CloudStorageInterface
 
     public function exists(string $path): bool
     {
-        try {
-            $this->getClient()->getBlobProperties($this->container, $this->prefixedPath($path));
-
-            return true;
-        } catch (\MicrosoftAzure\Storage\Common\Exceptions\ServiceException) {
-            return false;
-        }
+        return $this->properties($path) !== null;
     }
 
     public function size(string $path): ?int
     {
-        try {
-            $props = $this->getClient()->getBlobProperties(
-                $this->container,
-                $this->prefixedPath($path),
-            );
-
-            return (int) $props->getProperties()->getContentLength();
-        } catch (\MicrosoftAzure\Storage\Common\Exceptions\ServiceException) {
-            return null;
-        }
+        return $this->properties($path)['size'] ?? null;
     }
 
     public function mimeType(string $path): ?string
     {
-        try {
-            $props = $this->getClient()->getBlobProperties(
-                $this->container,
-                $this->prefixedPath($path),
-            );
-
-            return $props->getProperties()->getContentType();
-        } catch (\MicrosoftAzure\Storage\Common\Exceptions\ServiceException) {
-            return null;
-        }
+        return $this->properties($path)['type'] ?? null;
     }
 
     public function lastModified(string $path): ?int
     {
-        try {
-            $props = $this->getClient()->getBlobProperties(
-                $this->container,
-                $this->prefixedPath($path),
-            );
-
-            $date = $props->getProperties()->getLastModified();
-
-            return $date instanceof \DateTimeInterface ? $date->getTimestamp() : null;
-        } catch (\MicrosoftAzure\Storage\Common\Exceptions\ServiceException) {
-            return null;
-        }
+        return $this->properties($path)['modified'] ?? null;
     }
 
     public function checksum(string $path, string $algo = 'sha256'): ?string
@@ -190,16 +170,17 @@ final class AzureBlobDriver implements CloudStorageInterface
 
     public function visibility(string $path): ?Visibility
     {
-        try {
-            $acl = $this->getClient()->getContainerAcl($this->container);
-            $access = $acl->getContainerAccess();
+        $response = $this->send(HttpMethod::GET, '', ['restype' => 'container']);
 
-            return $access === 'container' || $access === 'blob'
-                ? Visibility::Public
-                : Visibility::Private;
-        } catch (\MicrosoftAzure\Storage\Common\Exceptions\ServiceException) {
+        if ($response->statusCode === 404) {
             return null;
         }
+
+        $this->expect('visibility', $response, 200);
+
+        return $response->header('x-ms-blob-public-access') !== null
+            ? Visibility::Public
+            : Visibility::Private;
     }
 
     public function setVisibility(string $path, Visibility $visibility): void
@@ -212,17 +193,31 @@ final class AzureBlobDriver implements CloudStorageInterface
 
     public function copy(string $source, string $destination): bool
     {
-        $srcKey  = $this->prefixedPath($source);
-        $destKey = $this->prefixedPath($destination);
+        $target = $this->prefixedPath($destination);
+        $from   = $this->blobUrl($this->prefixedPath($source));
+        $sas    = $this->connection()['sas'];
 
-        $sourceUrl = sprintf(
-            '%s/%s/%s',
-            rtrim($this->getClient()->getUri(), '/'),
-            $this->container,
-            $srcKey,
-        );
+        $response = $this->send(HttpMethod::PUT, $target, headers: [
+            'x-ms-copy-source' => $sas === '' ? $from : "{$from}?{$sas}",
+        ]);
+        $this->expect('copy', $response, 202);
 
-        $this->getClient()->copyBlob($this->container, $destKey, $sourceUrl);
+        // Azure may finish a large copy later. move() deletes the source, so wait for the end.
+        $deadline = time() + 300;
+
+        while ($response->header('x-ms-copy-status') === 'pending') {
+            if (time() >= $deadline) {
+                throw new StorageException("Azure copy of {$source} did not finish in 5 minutes");
+            }
+
+            usleep(500_000);
+            $response = $this->send(HttpMethod::GET, $target, headers: ['x-ms-range' => 'bytes=0-0']);
+            $this->expect('copy', $response, 206);
+        }
+
+        if ($response->header('x-ms-copy-status') !== 'success') {
+            throw new StorageException("Azure copy of {$source} failed");
+        }
 
         return true;
     }
@@ -240,34 +235,22 @@ final class AzureBlobDriver implements CloudStorageInterface
 
     public function url(string $path): string
     {
-        $endpoint = $this->options['url'] ?? $this->getClient()->getUri();
+        $key = $this->prefixedPath($path);
+        $url = $this->options['url'] ?? null;
 
-        return rtrim($endpoint, '/') . '/' . $this->container . '/' . $this->prefixedPath($path);
+        return is_string($url) && $url !== ''
+            ? rtrim($url, '/') . '/' . $this->container . '/' . self::encodeKey($key)
+            : $this->blobUrl($key);
     }
 
     public function files(string $directory = '', bool $recursive = false): array
     {
-        $prefix = $this->prefixedPath($directory);
+        $files = [];
 
-        if ($prefix !== '' && !str_ends_with($prefix, '/')) {
-            $prefix .= '/';
-        }
-
-        $options = new \MicrosoftAzure\Storage\Blob\Models\ListBlobsOptions();
-        $options->setPrefix($prefix);
-
-        if (!$recursive) {
-            $options->setDelimiter('/');
-        }
-
-        $result = $this->getClient()->listBlobs($this->container, $options);
-        $files  = [];
-
-        foreach ($result->getBlobs() as $blob) {
-            $name = $blob->getName();
-
-            if ($name !== $prefix) {
-                $files[] = $this->stripPrefix($name);
+        foreach ($this->list($this->directoryPrefix($directory), $recursive ? '' : '/') as $entry) {
+            // A name that ends in "/" is the marker of a directory.
+            if (!$entry['directory'] && !str_ends_with($entry['name'], '/')) {
+                $files[] = $this->stripPrefix($entry['name']);
             }
         }
 
@@ -276,21 +259,12 @@ final class AzureBlobDriver implements CloudStorageInterface
 
     public function directories(string $directory = '', bool $recursive = false): array
     {
-        $prefix = $this->prefixedPath($directory);
+        $dirs = [];
 
-        if ($prefix !== '' && !str_ends_with($prefix, '/')) {
-            $prefix .= '/';
-        }
-
-        $options = new \MicrosoftAzure\Storage\Blob\Models\ListBlobsOptions();
-        $options->setPrefix($prefix);
-        $options->setDelimiter('/');
-
-        $result = $this->getClient()->listBlobs($this->container, $options);
-        $dirs   = [];
-
-        foreach ($result->getBlobPrefixes() as $blobPrefix) {
-            $dirs[] = rtrim($this->stripPrefix($blobPrefix->getName()), '/');
+        foreach ($this->list($this->directoryPrefix($directory), '/') as $entry) {
+            if ($entry['directory']) {
+                $dirs[] = rtrim($this->stripPrefix($entry['name']), '/');
+            }
         }
 
         return $dirs;
@@ -304,15 +278,8 @@ final class AzureBlobDriver implements CloudStorageInterface
 
     public function deleteDirectory(string $path): bool
     {
-        $prefix = $this->prefixedPath(rtrim($path, '/')) . '/';
-
-        $options = new \MicrosoftAzure\Storage\Blob\Models\ListBlobsOptions();
-        $options->setPrefix($prefix);
-
-        $result = $this->getClient()->listBlobs($this->container, $options);
-
-        foreach ($result->getBlobs() as $blob) {
-            $this->getClient()->deleteBlob($this->container, $blob->getName());
+        foreach ($this->list($this->prefixedPath(rtrim($path, '/')) . '/', '') as $entry) {
+            $this->deleteBlob($entry['name']);
         }
 
         return true;
@@ -325,23 +292,18 @@ final class AzureBlobDriver implements CloudStorageInterface
         \DateTimeInterface $expiration,
         array $options = [],
     ): string {
-        $key  = $this->prefixedPath($path);
-        $sas  = $this->generateSas($key, 'r', $expiration);
-        $base = $this->url($path);
-
-        return $base . '?' . $sas;
+        return $this->signedUrl($path, 'r', $expiration);
     }
 
+    /**
+     * The client sends the file with PUT and the header `x-ms-blob-type: BlockBlob`.
+     */
     public function presignedUploadUrl(
         string $path,
         \DateTimeInterface $expiration,
         array $options = [],
     ): string {
-        $key  = $this->prefixedPath($path);
-        $sas  = $this->generateSas($key, 'cw', $expiration);
-        $base = $this->url($path);
-
-        return $base . '?' . $sas;
+        return $this->signedUrl($path, 'cw', $expiration);
     }
 
     // ── Driver Identity ──────────────────────────────────────────
@@ -351,73 +313,340 @@ final class AzureBlobDriver implements CloudStorageInterface
         return 'azure';
     }
 
-    // ── Internal ─────────────────────────────────────────────────
+    // ── Requests ─────────────────────────────────────────────────
 
     /**
-     * @return \MicrosoftAzure\Storage\Blob\BlobRestProxy
+     * @param string                $key     Blob name, or an empty string for the container
+     * @param array<string, string> $query
+     * @param array<string, string> $headers
      */
-    private function getClient(): object
-    {
-        if ($this->client !== null) {
-            return $this->client;
+    private function send(
+        HttpMethod $method,
+        string $key,
+        array $query = [],
+        array $headers = [],
+        ?string $body = null,
+    ): HttpResponse {
+        $connection = $this->connection();
+        $url        = $this->blobUrl($key);
+        $headers   += ['x-ms-date' => gmdate('D, d M Y H:i:s') . ' GMT', 'x-ms-version' => self::API_VERSION];
+        $search     = http_build_query($query, '', '&', PHP_QUERY_RFC3986);
+
+        if ($method === HttpMethod::PUT) {
+            // Without a body cURL sends no Content-Length, which Azure requires.
+            $body ??= '';
+            // cURL adds a type of its own when there is none, which breaks the signature.
+            $headers += ['Content-Type' => 'application/octet-stream'];
         }
 
-        if (!class_exists(\MicrosoftAzure\Storage\Blob\BlobRestProxy::class)) {
-            throw new StorageException(
-                'Azure driver requires microsoft/azure-storage-blob ^1.5. '
-                . 'Run: composer require microsoft/azure-storage-blob',
+        if ($connection['key'] !== '') {
+            $headers['Authorization'] = $this->sharedKey($method, $url, $query, $headers, strlen($body ?? ''));
+        } elseif ($connection['sas'] !== '') {
+            $search = ltrim("{$search}&{$connection['sas']}", '&');
+        } else {
+            $headers['Authorization'] = 'Bearer ' . $this->identityToken();
+        }
+
+        return $this->request(new RequestContext($method, $search === '' ? $url : "{$url}?{$search}", $headers, $body));
+    }
+
+    private function request(RequestContext $request): HttpResponse
+    {
+        $this->transport ??= new CurlTransport(new ClientConfig(timeout: 300, maxRedirects: 0));
+
+        try {
+            return $this->transport->send($request);
+        } catch (\Throwable $e) {
+            // The original message can hold the full URL, and with it a shared access signature.
+            throw new StorageException('Azure storage could not be reached (' . $e::class . ')', $e->getCode());
+        }
+    }
+
+    private function expect(string $operation, HttpResponse $response, int $status): void
+    {
+        if ($response->statusCode !== $status) {
+            $code = $response->header('x-ms-error-code') ?? '';
+
+            throw new StorageException(rtrim("Azure {$operation} failed: {$response->statusCode} {$code}"));
+        }
+    }
+
+    private function deleteBlob(string $key): void
+    {
+        $response = $this->send(HttpMethod::DELETE, $key);
+
+        if ($response->statusCode !== 404) {
+            $this->expect('delete', $response, 202);
+        }
+    }
+
+    /**
+     * @return array{name: string, directory: bool, size: int, type: string, modified: int}|null
+     */
+    private function properties(string $path): ?array
+    {
+        $key = $this->prefixedPath($path);
+
+        // Names come in order, so the exact name is the first one that starts with it.
+        foreach ($this->list($key, '', 1) as $entry) {
+            return $entry['name'] === $key ? $entry : null;
+        }
+
+        return null;
+    }
+
+    /**
+     * @return \Generator<int, array{name: string, directory: bool, size: int, type: string, modified: int}>
+     */
+    private function list(string $prefix, string $delimiter, int $pageSize = 5000): \Generator
+    {
+        $marker = '';
+
+        do {
+            $response = $this->send(HttpMethod::GET, '', array_filter([
+                'restype'    => 'container',
+                'comp'       => 'list',
+                'prefix'     => $prefix,
+                'delimiter'  => $delimiter,
+                'marker'     => $marker,
+                'maxresults' => (string) $pageSize,
+            ], static fn(string $value): bool => $value !== ''));
+
+            if ($response->statusCode === 404) {
+                return;
+            }
+
+            $this->expect('list', $response, 200);
+            // The answer starts with a byte order mark.
+            $xml = @simplexml_load_string(preg_replace('/^\xEF\xBB\xBF/', '', $response->body) ?? '');
+
+            if ($xml === false) {
+                throw new StorageException('Azure list failed: the answer is not valid XML');
+            }
+
+            foreach ($xml->Blobs->children() ?? [] as $kind => $item) {
+                $name = (string) $item->Name;
+
+                yield [
+                    'name'      => (string) $item->Name['Encoded'] === 'true' ? rawurldecode($name) : $name,
+                    'directory' => $kind === 'BlobPrefix',
+                    'size'      => (int) (string) $item->Properties->{'Content-Length'},
+                    'type'      => (string) $item->Properties->{'Content-Type'},
+                    'modified'  => (int) strtotime((string) $item->Properties->{'Last-Modified'}),
+                ];
+            }
+
+            $marker = (string) $xml->NextMarker;
+        } while ($marker !== '');
+    }
+
+    // ── Sign-in ──────────────────────────────────────────────────
+
+    /**
+     * @return array{endpoint: string, account: string, key: string, sas: string}
+     */
+    private function connection(): array
+    {
+        return $this->connection ??= $this->readConnection();
+    }
+
+    /**
+     * @return array{endpoint: string, account: string, key: string, sas: string}
+     */
+    private function readConnection(): array
+    {
+        if ($this->connectionString === '') {
+            $endpoint = $this->options['endpoint'] ?? null;
+
+            if (!is_string($endpoint) || !str_starts_with($endpoint, 'https://')) {
+                throw new StorageException('Azure storage needs a connection string, or an https endpoint to use the managed identity');
+            }
+
+            return ['endpoint' => rtrim($endpoint, '/'), 'account' => '', 'key' => '', 'sas' => ''];
+        }
+
+        $parts = [];
+
+        foreach (explode(';', $this->connectionString) as $part) {
+            [$name, $value] = explode('=', $part, 2) + [1 => ''];
+            $parts[strtolower(trim($name))] = trim($value);
+        }
+
+        if (($parts['usedevelopmentstorage'] ?? '') === 'true') {
+            // The public account of the local emulator.
+            $parts += [
+                'accountname'  => 'devstoreaccount1',
+                'accountkey'   => 'Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==',
+                'blobendpoint' => 'http://127.0.0.1:10000/devstoreaccount1',
+            ];
+        }
+
+        $account  = $parts['accountname'] ?? '';
+        $endpoint = $parts['blobendpoint'] ?? '';
+
+        if ($endpoint === '' && $account !== '') {
+            $endpoint = sprintf(
+                '%s://%s.blob.%s',
+                $parts['defaultendpointsprotocol'] ?? 'https',
+                $account,
+                $parts['endpointsuffix'] ?? 'core.windows.net',
             );
         }
 
-        $this->client = \MicrosoftAzure\Storage\Blob\BlobRestProxy::createBlobService(
-            $this->connectionString,
-        );
+        $key = $parts['accountkey'] ?? '';
+        $sas = ltrim($parts['sharedaccesssignature'] ?? '', '?');
 
-        return $this->client;
+        if ($endpoint === '' || ($key === '' && $sas === '') || ($key !== '' && $account === '')) {
+            throw new StorageException(
+                'The Azure connection string needs AccountName and AccountKey, or BlobEndpoint and SharedAccessSignature',
+            );
+        }
+
+        return ['endpoint' => rtrim($endpoint, '/'), 'account' => $account, 'key' => $key, 'sas' => $sas];
     }
 
     /**
-     * Generate a SAS (Shared Access Signature) token string.
-     *
-     * @param string             $blobKey     Blob key
-     * @param string             $permissions SAS permissions: r=read, c=create, w=write, d=delete
-     * @param \DateTimeInterface $expiration  Expiration time
+     * @param array<string, string> $query
+     * @param array<string, string> $headers
      */
-    private function generateSas(
-        string $blobKey,
-        string $permissions,
-        \DateTimeInterface $expiration,
-    ): string {
-        $helper = new \MicrosoftAzure\Storage\Common\SharedAccessSignatureHelper(
-            $this->extractAccountName(),
-            $this->extractAccountKey(),
-        );
-
-        return $helper->generateBlobServiceSharedAccessSignatureToken(
-            'b',
-            $this->container . '/' . $blobKey,
-            $permissions,
-            $expiration,
-            new \DateTimeImmutable(),
-        );
-    }
-
-    private function extractAccountName(): string
+    private function sharedKey(HttpMethod $method, string $url, array $query, array $headers, int $length): string
     {
-        if (preg_match('/AccountName=([^;]+)/i', $this->connectionString, $m)) {
-            return $m[1];
+        $own = array_filter($headers, static fn(string $name): bool => str_starts_with($name, 'x-ms-'), ARRAY_FILTER_USE_KEY);
+        ksort($own);
+        ksort($query);
+        $account = $this->connection()['account'];
+
+        $lines = [
+            $method->value,
+            '', // Content-Encoding
+            '', // Content-Language
+            $length === 0 ? '' : (string) $length,
+            '', // Content-MD5
+            $headers['Content-Type'] ?? '',
+            '', // Date, sent as x-ms-date
+            '', '', '', '', // Conditions
+            '', // Range, sent as x-ms-range
+        ];
+
+        foreach ($own as $name => $value) {
+            $lines[] = "{$name}:{$value}";
         }
 
-        throw new StorageException('Cannot extract AccountName from connection string');
-    }
+        $lines[] = "/{$account}" . parse_url($url, PHP_URL_PATH);
 
-    private function extractAccountKey(): string
-    {
-        if (preg_match('/AccountKey=([^;]+)/i', $this->connectionString, $m)) {
-            return $m[1];
+        foreach ($query as $name => $value) {
+            $lines[] = "{$name}:{$value}";
         }
 
-        throw new StorageException('Cannot extract AccountKey from connection string');
+        return "SharedKey {$account}:" . $this->sign(implode("\n", $lines));
+    }
+
+    private function sign(string $text): string
+    {
+        $key = base64_decode($this->connection()['key'], true);
+
+        if ($key === false) {
+            throw new StorageException('The Azure account key is not valid base64');
+        }
+
+        return base64_encode(hash_hmac('sha256', $text, $key, true));
+    }
+
+    /** Asks the address that Azure gives to every app with an identity. */
+    private function identityToken(): string
+    {
+        if ($this->token !== null && $this->token['expires'] > time() + 300) {
+            return $this->token['value'];
+        }
+
+        $endpoint = getenv('IDENTITY_ENDPOINT');
+        $secret   = getenv('IDENTITY_HEADER');
+
+        if (!is_string($endpoint) || $endpoint === '' || !is_string($secret)) {
+            throw new StorageException('This app has no managed identity. Set a connection string instead');
+        }
+
+        $query  = ['resource' => 'https://storage.azure.com/', 'api-version' => '2019-08-01'];
+        $client = $this->options['client_id'] ?? null;
+
+        if (is_string($client) && $client !== '') {
+            $query['client_id'] = $client;
+        }
+
+        $response = $this->request(new RequestContext(
+            HttpMethod::GET,
+            $endpoint . '?' . http_build_query($query),
+            ['X-IDENTITY-HEADER' => $secret],
+        ));
+        $this->expect('sign-in', $response, 200);
+
+        $data  = json_decode($response->body, true);
+        $value = is_array($data) ? $data['access_token'] ?? null : null;
+
+        if (!is_array($data) || !is_string($value)) {
+            throw new StorageException('Azure sign-in failed: the identity service gave no token');
+        }
+
+        $expires     = $data['expires_on'] ?? 0;
+        $this->token = ['value' => $value, 'expires' => is_numeric($expires) ? (int) $expires : 0];
+
+        return $value;
+    }
+
+    /**
+     * @param string $permissions SAS permissions: r=read, c=create, w=write, d=delete
+     */
+    private function signedUrl(string $path, string $permissions, \DateTimeInterface $expiration): string
+    {
+        ['endpoint' => $endpoint, 'account' => $account, 'key' => $key] = $this->connection();
+
+        if ($key === '') {
+            throw new StorageException('Signed Azure URLs need a connection string with an account key');
+        }
+
+        $expires  = gmdate('Y-m-d\TH:i:s\Z', $expiration->getTimestamp());
+        $protocol = str_starts_with($endpoint, 'https://') ? 'https' : 'https,http';
+        $resource = "/blob/{$account}/{$this->container}/{$this->prefixedPath($path)}";
+
+        $signature = $this->sign(implode("\n", [
+            $permissions, '', $expires, $resource,
+            '', // Stored access policy
+            '', // IP range
+            $protocol, self::API_VERSION,
+            'b', // The resource is a blob
+            '', '', // Snapshot and encryption scope
+            '', '', '', '', '', // Response headers
+        ]));
+
+        return $this->url($path) . '?' . http_build_query([
+            'sv'  => self::API_VERSION,
+            'spr' => $protocol,
+            'se'  => $expires,
+            'sr'  => 'b',
+            'sp'  => $permissions,
+            'sig' => $signature,
+        ], '', '&', PHP_QUERY_RFC3986);
+    }
+
+    // ── Paths ────────────────────────────────────────────────────
+
+    private function blobUrl(string $key): string
+    {
+        $url = $this->connection()['endpoint'] . '/' . $this->container;
+
+        return $key === '' ? $url : $url . '/' . self::encodeKey($key);
+    }
+
+    private static function encodeKey(string $key): string
+    {
+        return implode('/', array_map(rawurlencode(...), explode('/', $key)));
+    }
+
+    private function directoryPrefix(string $directory): string
+    {
+        $prefix = $this->prefixedPath($directory);
+
+        return $prefix === '' || str_ends_with($prefix, '/') ? $prefix : $prefix . '/';
     }
 
     private function prefixedPath(string $path): string

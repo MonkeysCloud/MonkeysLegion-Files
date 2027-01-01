@@ -154,6 +154,7 @@ final class FilesServiceProvider
                 prefix: $config['prefix'] ?? '',
                 defaultVisibility: Visibility::tryFrom($config['visibility'] ?? 'private')
                     ?? Visibility::Private,
+                options: array_intersect_key($config, ['url' => 1, 'endpoint' => 1, 'client_id' => 1]),
             ),
             'memory' => new MemoryDriver(
                 defaultVisibility: Visibility::tryFrom($config['visibility'] ?? 'private')
